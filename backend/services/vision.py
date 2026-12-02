@@ -1,20 +1,113 @@
-"""AI Vision service for food photo analysis"""
+"""AI Vision service for food photo analysis.
+
+Model configuration — env-overridable so a model retirement is a config change,
+not a code edit + redeploy:
+    VISION_MODEL       primary   (default: deepseek/deepseek-v4.1-flash-1017)
+    VISION_FALLBACK    secondary (default: z-ai/glm-5.3-flash)
+    VISION_MAX_TOKENS  default 3000
+
+WHY THE FALLBACK AND THE HIGH TOKEN BUDGET:
+  * google/gemini-2.5-flash was retired by OpenRouter (HTTP 404) and every call
+    silently became 0 calories. Never depend on a single vendor again.
+  * Current-generation models REASON before answering. DeepSeek emits ~1,200-1,400
+    completion tokens for one food photo, so the old 800-token budget truncated
+    the JSON mid-object; json.loads then rejected it -> 0 calories. A generous
+    budget is REQUIRED, not optional.
+
+Failure contract: every public function returns a dict carrying an "error" key
+when the analysis did not happen, so callers can surface it (see create_meal in
+main.py). A failed analysis is never presented as a bare, unexplained zero.
+"""
 import httpx
 import json
 import os
 import base64
 
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
-VISION_MODEL = "google/gemini-2.5-flash"
+VISION_MODEL = os.getenv("VISION_MODEL", "deepseek/deepseek-v4.1-flash-1017")
+VISION_FALLBACK = os.getenv("VISION_FALLBACK", "z-ai/glm-5.3-flash")
+VISION_MAX_TOKENS = int(os.getenv("VISION_MAX_TOKENS", "3000"))
+
+API_URL = "https://openrouter.ai/api/v1/chat/completions"
 
 
-def _get_key(r, *keys, default=0):
+class VisionError(RuntimeError):
+    """A model call failed in a way the caller must be told about."""
+
+
+def _get_key(r, *keys, default: float = 0):
     """Try multiple key names (Gemini vs GPT-4o style JSON)."""
     for k in keys:
         val = r.get(k)
         if val is not None:
             return val
     return default
+
+
+def _extract_json(content: str) -> dict:
+    """Pull a JSON object out of a model reply, tolerating prose and fences."""
+    if not content or not content.strip():
+        raise VisionError("model returned empty content")
+    raw = content.strip()
+    if "```json" in raw:
+        raw = raw.split("```json")[1].split("```")[0].strip()
+    elif "```" in raw:
+        raw = raw.split("```")[1].split("```")[0].strip()
+    if not raw.startswith("{"):
+        i = raw.find("{")
+        if i == -1:
+            raise VisionError(f"no JSON object found in reply: {raw[:120]!r}")
+        raw = raw[i:]
+    return json.loads(raw)
+
+
+async def _chat(client: httpx.AsyncClient, model: str, content, max_tokens: int) -> dict:
+    """One model call. Raises VisionError on ANY failure — never returns junk."""
+    resp = await client.post(
+        API_URL,
+        headers={"Authorization": f"Bearer {OPENROUTER_API_KEY}",
+                 "Content-Type": "application/json"},
+        json={"model": model, "messages": [{"role": "user", "content": content}],
+              "max_tokens": max_tokens},
+    )
+    # httpx does NOT raise on 4xx by default. Without this check a 404 becomes a
+    # KeyError on data["choices"] — which the old code read as "0 calories".
+    if resp.status_code != 200:
+        raise VisionError(f"{model} HTTP {resp.status_code}: {resp.text[:200]}")
+
+    data = resp.json()
+    choices = data.get("choices") or []
+    if not choices:
+        raise VisionError(f"{model} returned no choices: {str(data)[:200]}")
+
+    ch = choices[0]
+    out = (ch.get("message") or {}).get("content")
+    if not out:
+        raise VisionError(
+            f"{model} returned empty content (finish_reason={ch.get('finish_reason')}); "
+            f"raise VISION_MAX_TOKENS above {max_tokens}"
+        )
+    return _extract_json(out)
+
+
+async def _call_with_fallback(client: httpx.AsyncClient, content, max_tokens: int):
+    """Try the primary model, then the fallback vendor. Returns (parsed, error)."""
+    errors = []
+    for model in (VISION_MODEL, VISION_FALLBACK):
+        if not model:
+            continue
+        try:
+            return await _chat(client, model, content, max_tokens), None
+        except Exception as e:                                    # noqa: BLE001
+            errors.append(f"{model}: {e}")
+    return None, " | ".join(errors)
+
+
+def _zeros(error: str) -> dict:
+    return {"total_calories": 0, "protein_g": 0, "carbs_g": 0, "fat_g": 0, "fiber_g": 0,
+            "foods": [], "scan_type": "error", "serving_size": "", "comment": "",
+            "error": error}
+
 
 async def analyze_food_photo(image_path: str) -> dict:
     """Analyze any food-related image using OpenRouter vision API.
@@ -24,9 +117,7 @@ async def analyze_food_photo(image_path: str) -> dict:
     - Receipt / order list: list food items + estimate macros
     """
     if not OPENROUTER_API_KEY:
-        return {"total_calories": 0, "protein_g": 0, "carbs_g": 0, "fat_g": 0, "fiber_g": 0,
-                "foods": [], "scan_type": "unknown", "comment": "",
-                "error": "OPENROUTER_API_KEY is not configured"}
+        return _zeros("OPENROUTER_API_KEY is not configured")
 
     with open(image_path, "rb") as f:
         image_data = base64.b64encode(f.read()).decode("utf-8")
@@ -51,55 +142,40 @@ async def analyze_food_photo(image_path: str) -> dict:
         "- Keep realistic values. If unsure, make a reasonable estimate."
     )
 
-    async with httpx.AsyncClient(timeout=30) as client:
-        try:
-            resp = await client.post(
-                "https://openrouter.ai/api/v1/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": VISION_MODEL,
-                    "messages": [{
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": prompt},
-                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_data}"}},
-                        ],
-                    }],
-                    "max_tokens": 800,
-                },
-            )
-            data = resp.json()
-            content = data["choices"][0]["message"]["content"]
-            if "```json" in content:
-                content = content.split("```json")[1].split("```")[0].strip()
-            elif "```" in content:
-                content = content.split("```")[1].split("```")[0].strip()
-            result = json.loads(content)
-            return {
-                "total_calories": _get_key(result, "total_calories", "calories", default=0),
-                "protein_g": _get_key(result, "total_protein_g", "protein_g", "protein"),
-                "carbs_g": _get_key(result, "total_carbs_g", "carbs_g", "carbs"),
-                "fat_g": _get_key(result, "total_fat_g", "fat_g", "fat"),
-                "fiber_g": _get_key(result, "total_fiber_g", "fiber_g", "fiber", default=0),
-                "foods": result.get("foods", []),
-                "scan_type": result.get("scan_type", "food"),
-                "serving_size": result.get("serving_size", ""),
-                "comment": result.get("comment", ""),
-            }
-        except Exception as e:
-            return {"total_calories": 0, "protein_g": 0, "carbs_g": 0, "fat_g": 0, "fiber_g": 0, "foods": [], "scan_type": "error", "serving_size": "", "comment": "", "error": str(e)}
+    content = [
+        {"type": "text", "text": prompt},
+        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_data}"}},
+    ]
+
+    async with httpx.AsyncClient(timeout=60) as client:
+        result, error = await _call_with_fallback(client, content, VISION_MAX_TOKENS)
+
+    if result is None:
+        return _zeros(error or "all vision models failed")
+
+    return {
+        "total_calories": _get_key(result, "total_calories", "calories", default=0),
+        "protein_g": _get_key(result, "total_protein_g", "protein_g", "protein"),
+        "carbs_g": _get_key(result, "total_carbs_g", "carbs_g", "carbs"),
+        "fat_g": _get_key(result, "total_fat_g", "fat_g", "fat"),
+        "fiber_g": _get_key(result, "total_fiber_g", "fiber_g", "fiber", default=0),
+        "foods": result.get("foods", []),
+        "scan_type": result.get("scan_type", "food"),
+        "serving_size": result.get("serving_size", ""),
+        "comment": result.get("comment", ""),
+    }
 
 
 async def adjust_meal_nutrition(meal_name: str, current_calories: float, current_protein: float, current_carbs: float, current_fat: float, current_fiber: float, adjustment_text: str) -> dict:
     """Use AI to adjust meal nutrition based on user's natural language edit.
     e.g. 'I didn't eat the rice', 'the portion was smaller', 'I added extra egg'.
     Returns adjusted values that the user can review before saving.
+    On failure the meal's existing values are returned unchanged — never zeros.
     """
+    keep = {"calories": current_calories, "protein_g": current_protein,
+            "carbs_g": current_carbs, "fat_g": current_fat, "fiber_g": current_fiber}
     if not OPENROUTER_API_KEY:
-        return {"calories": current_calories, "protein_g": current_protein, "carbs_g": current_carbs, "fat_g": current_fat, "fiber_g": current_fiber}
+        return {**keep, "error": "OPENROUTER_API_KEY is not configured"}
 
     prompt = (
         f"A meal was logged as '{meal_name}' with these estimated values:\n"
@@ -115,42 +191,27 @@ async def adjust_meal_nutrition(meal_name: str, current_calories: float, current
         "Keep values realistic for a single meal. If unsure, make a reasonable estimate."
     )
 
-    async with httpx.AsyncClient(timeout=15) as client:
-        try:
-            resp = await client.post(
-                "https://openrouter.ai/api/v1/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": VISION_MODEL,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "max_tokens": 500,
-                },
-            )
-            data = resp.json()
-            content = data["choices"][0]["message"]["content"]
-            if "```json" in content:
-                content = content.split("```json")[1].split("```")[0].strip()
-            elif "```" in content:
-                content = content.split("```")[1].split("```")[0].strip()
-            result = json.loads(content)
-            return {
-                "calories": _get_key(result, "calories", default=current_calories),
-                "protein_g": _get_key(result, "protein_g", "protein", default=current_protein),
-                "carbs_g": _get_key(result, "carbs_g", "carbs", default=current_carbs),
-                "fat_g": _get_key(result, "fat_g", "fat", default=current_fat),
-                "fiber_g": _get_key(result, "fiber_g", "fiber", default=current_fiber),
-            }
-        except Exception as e:
-            return {"calories": current_calories, "protein_g": current_protein, "carbs_g": current_carbs, "fat_g": current_fat, "fiber_g": current_fiber, "error": str(e)}
+    async with httpx.AsyncClient(timeout=45) as client:
+        result, error = await _call_with_fallback(client, prompt, 1500)
+
+    if result is None:
+        return {**keep, "error": error or "all vision models failed"}
+
+    return {
+        "calories": _get_key(result, "calories", default=current_calories),
+        "protein_g": _get_key(result, "protein_g", "protein", default=current_protein),
+        "carbs_g": _get_key(result, "carbs_g", "carbs", default=current_carbs),
+        "fat_g": _get_key(result, "fat_g", "fat", default=current_fat),
+        "fiber_g": _get_key(result, "fiber_g", "fiber", default=current_fiber),
+    }
 
 
 async def analyze_food_text(food_description: str) -> dict:
+    """Estimate nutrition for a free-text dish description.
+    On failure returns zeros WITH an error key so the caller can surface it.
+    """
     if not OPENROUTER_API_KEY:
-        return {"total_calories": 0, "protein_g": 0, "carbs_g": 0, "fat_g": 0, "fiber_g": 0,
-                "foods": [], "comment": "", "error": "OPENROUTER_API_KEY is not configured"}
+        return _zeros("OPENROUTER_API_KEY is not configured")
 
     prompt = (
         f"Estimate the nutrition for: '{food_description}'. "
@@ -177,44 +238,27 @@ async def analyze_food_text(food_description: str) -> dict:
         '"comment": "Short 1-line nutrition insight"}'
     )
 
-    async with httpx.AsyncClient(timeout=15) as client:
+    last_error = "no attempt made"
+    async with httpx.AsyncClient(timeout=45) as client:
         for attempt, current_prompt in enumerate([prompt, retry_prompt]):
-            try:
-                resp = await client.post(
-                    "https://openrouter.ai/api/v1/chat/completions",
-                    headers={
-                        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "model": VISION_MODEL,
-                        "messages": [{"role": "user", "content": current_prompt}],
-                        "max_tokens": 800,
-                    },
-                )
-                data = resp.json()
-                content = data["choices"][0]["message"]["content"]
-                if "```json" in content:
-                    content = content.split("```json")[1].split("```")[0].strip()
-                elif "```" in content:
-                    content = content.split("```")[1].split("```")[0].strip()
-                result = json.loads(content)
-                cals = _get_key(result, "total_calories", "calories", default=0)
-                pro = _get_key(result, "total_protein_g", "protein_g", "protein")
-                # First attempt returned all zeros — retry with firmer prompt
-                if attempt == 0 and cals == 0 and pro == 0:
-                    continue
-                return {
-                    "total_calories": cals,
-                    "protein_g": pro,
-                    "carbs_g": _get_key(result, "total_carbs_g", "carbs_g", "carbs"),
-                    "fat_g": _get_key(result, "total_fat_g", "fat_g", "fat"),
-                    "fiber_g": _get_key(result, "total_fiber_g", "fiber_g", "fiber", default=0),
-                    "foods": result.get("foods", []),
-                    "comment": result.get("comment", ""),
-                }
-            except Exception as e:
-                if attempt == 0:
-                    continue
-                return {"total_calories": 0, "protein_g": 0, "carbs_g": 0, "fat_g": 0, "fiber_g": 0, "foods": [], "comment": "", "error": str(e)}
-    return {"total_calories": 0, "protein_g": 0, "carbs_g": 0, "fat_g": 0, "fiber_g": 0, "foods": [], "comment": ""}
+            result, error = await _call_with_fallback(client, current_prompt, VISION_MAX_TOKENS)
+            if result is None:
+                last_error = error or "all vision models failed"
+                continue
+            cals = _get_key(result, "total_calories", "calories", default=0)
+            pro = _get_key(result, "total_protein_g", "protein_g", "protein")
+            # First attempt returned all zeros — retry with the firmer prompt
+            if attempt == 0 and cals == 0 and pro == 0:
+                last_error = "model returned all zeros"
+                continue
+            return {
+                "total_calories": cals,
+                "protein_g": pro,
+                "carbs_g": _get_key(result, "total_carbs_g", "carbs_g", "carbs"),
+                "fat_g": _get_key(result, "total_fat_g", "fat_g", "fat"),
+                "fiber_g": _get_key(result, "total_fiber_g", "fiber_g", "fiber", default=0),
+                "foods": result.get("foods", []),
+                "comment": result.get("comment", ""),
+            }
+
+    return _zeros(last_error)
